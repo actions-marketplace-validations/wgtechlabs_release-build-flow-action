@@ -59,10 +59,15 @@ check_jq() {
 CHANGELOG_PATH="${CHANGELOG_PATH:-./CHANGELOG.md}"
 VERSION="${VERSION:-}"
 VERSION_TAG="${VERSION_TAG:-}"
+VERSION_BUMP_TYPE="${VERSION_BUMP_TYPE:-none}"
 COMMITS_JSON="${COMMITS_JSON:-[]}"
+COMMIT_CONVENTION="${COMMIT_CONVENTION:-clean-commit}"
 
 # Current date in YYYY-MM-DD format
 RELEASE_DATE=$(date +%Y-%m-%d)
+
+NON_RELEASE_CLEAN_TYPES='["setup", "chore", "test", "docs", "release"]'
+NON_RELEASE_CONVENTIONAL_TYPES='["docs", "style", "refactor", "test", "build", "ci", "chore", "revert"]'
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -87,21 +92,17 @@ EOF
     log_info "Created initial changelog: ${file}"
 }
 
-# Generate changelog entry for a version
-generate_entry() {
-    local version="$1"
-    local date="$2"
-    local commits_json="$3"
-    
-    # Start entry
-    local entry="## [${version}] - ${date}"
-    
+# Generate grouped changelog body
+generate_sections_body() {
+    local commits_json="$1"
+    local body=""
+
     # Group commits by section
     local sections=("Added" "Changed" "Deprecated" "Removed" "Fixed" "Security")
-    
+
     for section in "${sections[@]}"; do
         local items=""
-        
+
         # Extract items for this section
         if command -v jq &> /dev/null; then
             items=$(echo "${commits_json}" | jq -r --arg sec "${section}" '
@@ -118,14 +119,148 @@ generate_entry() {
                 items=""
             fi
         fi
-        
+
         # Add section if it has items
         if [[ -n "${items}" ]]; then
-            entry="${entry}\n\n### ${section}\n\n${items}"
+            if [[ -n "${body}" ]]; then
+                body="${body}\n\n### ${section}\n\n${items}"
+            else
+                body="### ${section}\n\n${items}"
+            fi
         fi
     done
-    
+
+    echo -e "${body}"
+}
+
+# Generate changelog entry for a version
+generate_entry() {
+    local version="$1"
+    local date="$2"
+    local commits_json="$3"
+    local body=""
+
+    body=$(generate_sections_body "${commits_json}")
+
+    # Start entry
+    local entry="## [${version}] - ${date}"
+    if [[ -n "${body}" ]]; then
+        entry="${entry}\n\n${body}"
+    fi
+
     echo -e "${entry}"
+}
+
+supports_unreleased_convention() {
+    [[ "${COMMIT_CONVENTION}" == "clean-commit" ]] || [[ "${COMMIT_CONVENTION}" == "conventional" ]]
+}
+
+get_non_release_types_json() {
+    case "${COMMIT_CONVENTION}" in
+        clean-commit)
+            echo "${NON_RELEASE_CLEAN_TYPES}"
+            ;;
+        conventional)
+            echo "${NON_RELEASE_CONVENTIONAL_TYPES}"
+            ;;
+        *)
+            echo '[]'
+            ;;
+    esac
+}
+
+filter_non_release_commits() {
+    local commits_json="$1"
+
+    if ! command -v jq &> /dev/null; then
+        log_warning "jq is required to filter non-release-trigger commit types"
+        echo "[]"
+        return
+    fi
+
+    local allowed
+    allowed=$(get_non_release_types_json)
+    if [[ "${allowed}" == "[]" ]]; then
+        echo "[]"
+        return
+    fi
+
+    echo "${commits_json}" | jq -c --argjson allowed "${allowed}" '
+        [.[] | select(.type as $type | $allowed | index($type))]
+    '
+}
+
+set_unreleased_content() {
+    local file="$1"
+    local content="$2"
+
+    if [[ ! -f "${file}" ]]; then
+        create_initial_changelog "${file}"
+    fi
+
+    local unreleased_line
+    unreleased_line=$(grep -n "## \[Unreleased\]" "${file}" | cut -d: -f1 | head -n 1)
+
+    if [[ -z "${unreleased_line}" ]]; then
+        log_error "Could not find [Unreleased] section in ${file}"
+        exit 1
+    fi
+
+    local total_lines
+    total_lines=$(wc -l < "${file}")
+    local next_header_line=$((total_lines + 1))
+    local line_num=$((unreleased_line + 1))
+
+    while [[ ${line_num} -le ${total_lines} ]]; do
+        local line
+        line=$(sed -n "${line_num}p" "${file}")
+        if [[ "${line}" =~ ^##\ \[.*\] ]]; then
+            next_header_line=${line_num}
+            break
+        fi
+        line_num=$((line_num + 1))
+    done
+
+    local temp_file
+    temp_file=$(mktemp)
+
+    head -n "${unreleased_line}" "${file}" > "${temp_file}"
+    echo "" >> "${temp_file}"
+
+    if [[ -n "${content}" ]]; then
+        echo -e "${content}" >> "${temp_file}"
+        echo "" >> "${temp_file}"
+    fi
+
+    if [[ ${next_header_line} -le ${total_lines} ]]; then
+        tail -n "+${next_header_line}" "${file}" >> "${temp_file}"
+    fi
+
+    if cmp -s "${file}" "${temp_file}"; then
+        rm -f "${temp_file}"
+        return 1
+    fi
+
+    mv "${temp_file}" "${file}"
+    log_success "Updated [Unreleased] in ${file}"
+    return 0
+}
+
+update_unreleased_if_needed() {
+    local file="$1"
+    local commits_json="$2"
+
+    if [[ "${commits_json}" == "[]" ]] || [[ -z "${commits_json}" ]]; then
+        return 1
+    fi
+
+    local unreleased_content
+    unreleased_content=$(generate_sections_body "${commits_json}")
+    if [[ -z "${unreleased_content}" ]]; then
+        return 1
+    fi
+
+    set_unreleased_content "${file}" "${unreleased_content}"
 }
 
 # Insert entry into changelog
@@ -194,7 +329,11 @@ insert_entry() {
 # MAIN LOGIC
 # =============================================================================
 
-log_info "Generating changelog entry for ${VERSION}..."
+if [[ "${VERSION_BUMP_TYPE}" == "none" ]]; then
+    log_info "Evaluating [Unreleased] changelog updates..."
+else
+    log_info "Generating changelog entry for ${VERSION}..."
+fi
 
 # Check jq availability
 check_jq
@@ -207,11 +346,92 @@ if [[ "${COMMITS_JSON}" == "[]" ]] || [[ -z "${COMMITS_JSON}" ]]; then
     exit 0
 fi
 
+MONOREPO="${MONOREPO:-false}"
+PER_PACKAGE_CHANGELOG="${PER_PACKAGE_CHANGELOG:-true}"
+ROOT_CHANGELOG="${ROOT_CHANGELOG:-true}"
+PACKAGES_DATA="${PACKAGES_DATA:-[]}"
+PER_PACKAGE_COMMITS="${PER_PACKAGE_COMMITS:-}"
+
+if [[ "${VERSION_BUMP_TYPE}" == "none" ]]; then
+    if ! supports_unreleased_convention; then
+        log_info "Skipping [Unreleased] updates for ${COMMIT_CONVENTION}"
+        echo "updated=false" >> $GITHUB_OUTPUT
+        echo "changelog-entry=" >> $GITHUB_OUTPUT
+        echo "per-package-changelogs={}" >> $GITHUB_OUTPUT
+        exit 0
+    fi
+
+    UPDATED=false
+    PKG_CHANGELOGS="{}"
+    UNRELEASED_COMMITS=$(filter_non_release_commits "${COMMITS_JSON}")
+
+    if [[ "${ROOT_CHANGELOG}" == "true" ]]; then
+        if update_unreleased_if_needed "${CHANGELOG_PATH}" "${UNRELEASED_COMMITS}"; then
+            UPDATED=true
+        fi
+    else
+        log_info "Skipping root [Unreleased] update because root-changelog is disabled"
+    fi
+
+    if [[ "${MONOREPO}" == "true" ]] && [[ "${PER_PACKAGE_CHANGELOG}" == "true" ]] && command -v jq &> /dev/null; then
+        if [[ "${PACKAGES_DATA}" != "[]" ]]; then
+            while IFS= read -r package; do
+                pkg_name=$(echo "${package}" | jq -r '.name')
+                pkg_path=$(echo "${package}" | jq -r '.path')
+
+                pkg_commits="[]"
+                if [[ -n "${PER_PACKAGE_COMMITS}" ]] && [[ "${PER_PACKAGE_COMMITS}" != "{}" ]]; then
+                    pkg_commits=$(echo "${PER_PACKAGE_COMMITS}" | MSYS_NO_PATHCONV=1 jq -c --arg path "${pkg_path}" 'to_entries | map(select(.key == $path) | .value) | .[0] // []')
+                fi
+
+                if [[ "${pkg_commits}" == "[]" ]]; then
+                    continue
+                fi
+
+                pkg_unreleased_commits=$(filter_non_release_commits "${pkg_commits}")
+                if [[ "${pkg_unreleased_commits}" == "[]" ]]; then
+                    continue
+                fi
+
+                pkg_changelog_path="${pkg_path}/CHANGELOG.md"
+                pkg_unreleased_entry=$(generate_sections_body "${pkg_unreleased_commits}")
+                if [[ -z "${pkg_unreleased_entry}" ]]; then
+                    continue
+                fi
+
+                PKG_CHANGELOGS=$(echo "${PKG_CHANGELOGS}" | MSYS_NO_PATHCONV=1 jq -c --arg path "${pkg_path}" --arg entry "${pkg_unreleased_entry}" '. + {($path): $entry}')
+
+                if set_unreleased_content "${pkg_changelog_path}" "${pkg_unreleased_entry}"; then
+                    UPDATED=true
+                    log_success "Updated [Unreleased] for ${pkg_name}"
+                fi
+            done < <(echo "${PACKAGES_DATA}" | jq -c '.[]')
+        fi
+    fi
+
+    if [[ "${UPDATED}" == "false" ]]; then
+        log_warning "No non-release-trigger ${COMMIT_CONVENTION} changes produced changelog updates"
+    fi
+
+    echo "updated=${UPDATED}" >> $GITHUB_OUTPUT
+    echo "changelog-entry=" >> $GITHUB_OUTPUT
+    echo "per-package-changelogs=${PKG_CHANGELOGS}" >> $GITHUB_OUTPUT
+    exit 0
+fi
+
 # Generate entry
 CHANGELOG_ENTRY=$(generate_entry "${VERSION}" "${RELEASE_DATE}" "${COMMITS_JSON}")
 
+if supports_unreleased_convention && [[ "${ROOT_CHANGELOG}" == "true" ]]; then
+    set_unreleased_content "${CHANGELOG_PATH}" "" || true
+fi
+
 # Insert into changelog
-insert_entry "${CHANGELOG_PATH}" "${CHANGELOG_ENTRY}"
+if [[ "${ROOT_CHANGELOG}" == "true" ]]; then
+    insert_entry "${CHANGELOG_PATH}" "${CHANGELOG_ENTRY}"
+else
+    log_info "Skipping root changelog release entry because root-changelog is disabled"
+fi
 
 # Output results - use proper multiline output format
 {
@@ -226,12 +446,6 @@ log_success "Changelog entry generated successfully"
 # =============================================================================
 # MONOREPO MODE - Generate per-package changelogs
 # =============================================================================
-
-MONOREPO="${MONOREPO:-false}"
-PER_PACKAGE_CHANGELOG="${PER_PACKAGE_CHANGELOG:-true}"
-ROOT_CHANGELOG="${ROOT_CHANGELOG:-true}"
-PACKAGES_DATA="${PACKAGES_DATA:-[]}"
-PER_PACKAGE_COMMITS="${PER_PACKAGE_COMMITS:-}"
 
 if [[ "${MONOREPO}" != "true" ]]; then
     exit 0
@@ -258,7 +472,7 @@ if [[ "${PER_PACKAGE_CHANGELOG}" == "true" ]] && command -v jq &> /dev/null; the
             # Get commits for this package
             pkg_commits="[]"
             if [[ -n "${PER_PACKAGE_COMMITS}" ]] && [[ "${PER_PACKAGE_COMMITS}" != "{}" ]]; then
-                pkg_commits=$(echo "${PER_PACKAGE_COMMITS}" | jq --arg path "${pkg_path}" '.[$path] // []')
+                pkg_commits=$(echo "${PER_PACKAGE_COMMITS}" | MSYS_NO_PATHCONV=1 jq --arg path "${pkg_path}" 'to_entries | map(select(.key == $path) | .value) | .[0] // []')
             fi
             
             if [[ "${pkg_commits}" == "[]" ]]; then
@@ -270,10 +484,13 @@ if [[ "${PER_PACKAGE_CHANGELOG}" == "true" ]] && command -v jq &> /dev/null; the
             pkg_changelog_entry=$(generate_entry "${pkg_version}" "${RELEASE_DATE}" "${pkg_commits}")
             
             # Store generated entry for direct use by create-release step
-            PKG_CHANGELOGS=$(echo "${PKG_CHANGELOGS}" | jq -c --arg path "${pkg_path}" --arg entry "${pkg_changelog_entry}" '. + {($path): $entry}')
+            PKG_CHANGELOGS=$(echo "${PKG_CHANGELOGS}" | MSYS_NO_PATHCONV=1 jq -c --arg path "${pkg_path}" --arg entry "${pkg_changelog_entry}" '. + {($path): $entry}')
             
             # Insert into package changelog
             pkg_changelog_path="${pkg_path}/CHANGELOG.md"
+            if supports_unreleased_convention; then
+                set_unreleased_content "${pkg_changelog_path}" "" || true
+            fi
             insert_entry "${pkg_changelog_path}" "${pkg_changelog_entry}"
             
             log_success "Generated changelog for ${pkg_name}"

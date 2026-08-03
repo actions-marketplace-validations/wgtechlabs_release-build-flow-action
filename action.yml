@@ -19,11 +19,6 @@ inputs:
     required: false
     default: 'main'
   
-  dev-branch:
-    description: 'Name of the development branch'
-    required: false
-    default: 'dev'
-  
   # Version Configuration
   version-prefix:
     description: 'Prefix for version tags (e.g., v for v1.2.3)'
@@ -53,33 +48,15 @@ inputs:
   
   # Commit Type Mapping (Clean Commit to Keep a Changelog)
   commit-type-mapping:
-    description: 'JSON mapping of commit types to changelog sections (default: standard mapping)'
+    description: 'JSON mapping of commit types to changelog sections (empty uses convention-aware defaults)'
     required: false
-    default: |
-      {
-        "feat": "Added",
-        "new": "Added",
-        "add": "Added",
-        "fix": "Fixed",
-        "bugfix": "Fixed",
-        "revert": "Fixed",
-        "security": "Security",
-        "perf": "Changed",
-        "refactor": "Changed",
-        "update": "Changed",
-        "change": "Changed",
-        "chore": "Changed",
-        "setup": "Changed",
-        "deprecate": "Deprecated",
-        "remove": "Removed",
-        "delete": "Removed"
-      }
+    default: ''
   
   # Exclusion Configuration
   exclude-types:
-    description: 'Comma-separated list of commit types to exclude from changelog (e.g., docs,style,test)'
+    description: 'Comma-separated list of commit types to exclude from changelog (empty uses convention-aware defaults)'
     required: false
-    default: 'docs,style,test,ci,build,release'
+    default: ''
   
   exclude-scopes:
     description: 'Comma-separated list of commit scopes to exclude from changelog'
@@ -93,14 +70,14 @@ inputs:
     default: 'BREAKING CHANGE,BREAKING-CHANGE,breaking'
   
   minor-keywords:
-    description: 'Comma-separated keywords that trigger minor version bump'
+    description: 'Comma-separated keywords that trigger minor version bump (empty uses convention-aware defaults)'
     required: false
-    default: 'feat,new,add'
+    default: ''
   
   patch-keywords:
-    description: 'Comma-separated keywords that trigger patch version bump'
+    description: 'Comma-separated keywords that trigger patch version bump (empty uses convention-aware defaults)'
     required: false
-    default: 'fix,bugfix,security,perf,update,remove'
+    default: ''
   
   # Release Configuration
   create-release:
@@ -339,7 +316,6 @@ runs:
         bash ${{ github.action_path }}/scripts/validate-inputs.sh
       env:
         MAIN_BRANCH: ${{ inputs.main-branch }}
-        DEV_BRANCH: ${{ inputs.dev-branch }}
         VERSION_PREFIX: ${{ inputs.version-prefix }}
         INITIAL_VERSION: ${{ inputs.initial-version }}
         MONOREPO: ${{ inputs.monorepo }}
@@ -370,7 +346,6 @@ runs:
     
     - name: Parse Commits
       id: parse-commits
-      if: steps.detect-version.outputs.version-bump-type != 'none'
       shell: bash
       run: |
         bash ${{ github.action_path }}/scripts/parse-commits.sh
@@ -388,7 +363,7 @@ runs:
     
     - name: Generate Changelog
       id: generate-changelog
-      if: inputs.changelog-enabled == 'true' && steps.detect-version.outputs.version-bump-type != 'none'
+      if: inputs.changelog-enabled == 'true'
       shell: bash
       run: |
         bash ${{ github.action_path }}/scripts/generate-changelog.sh
@@ -396,7 +371,9 @@ runs:
         CHANGELOG_PATH: ${{ inputs.changelog-path }}
         VERSION: ${{ steps.detect-version.outputs.version }}
         VERSION_TAG: ${{ steps.detect-version.outputs.version-tag }}
+        VERSION_BUMP_TYPE: ${{ steps.detect-version.outputs.version-bump-type }}
         COMMITS_JSON: ${{ steps.parse-commits.outputs.commits-json }}
+        COMMIT_CONVENTION: ${{ inputs.commit-convention }}
         MONOREPO: ${{ inputs.monorepo }}
         PER_PACKAGE_CHANGELOG: ${{ inputs.per-package-changelog }}
         ROOT_CHANGELOG: ${{ inputs.root-changelog }}
@@ -417,7 +394,7 @@ runs:
         UNIFIED_VERSION: ${{ inputs.unified-version }}
     
     - name: Commit Changelog
-      if: inputs.commit-changelog == 'true' && inputs.changelog-enabled == 'true' && steps.detect-version.outputs.version-bump-type != 'none' && inputs.dry-run == 'false'
+      if: inputs.commit-changelog == 'true' && inputs.changelog-enabled == 'true' && steps.generate-changelog.outputs.updated == 'true' && inputs.dry-run == 'false'
       shell: bash
       run: |
         bash ${{ github.action_path }}/scripts/commit-changelog.sh

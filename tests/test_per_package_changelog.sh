@@ -39,7 +39,16 @@ run_test() {
     fi
 }
 
-# Extract the generate_entry function from generate-changelog.sh for unit testing
+# Extract the generate_sections_body and generate_entry functions from
+# generate-changelog.sh for unit testing.
+generate_sections_body_definition="$(
+    awk '
+        /^generate_sections_body[[:space:]]*\(\)[[:space:]]*\{/ { in_func=1 }
+        in_func { print }
+        in_func && /^}/ { exit }
+    ' "${GENERATE_CHANGELOG_SCRIPT}"
+)"
+
 generate_entry_definition="$(
     awk '
         /^generate_entry[[:space:]]*\(\)[[:space:]]*\{/ { in_func=1 }
@@ -48,11 +57,12 @@ generate_entry_definition="$(
     ' "${GENERATE_CHANGELOG_SCRIPT}"
 )"
 
-if [ -z "${generate_entry_definition}" ]; then
-    echo "Error: could not extract generate_entry from ${GENERATE_CHANGELOG_SCRIPT}" >&2
+if [ -z "${generate_sections_body_definition}" ] || [ -z "${generate_entry_definition}" ]; then
+    echo "Error: could not extract changelog helpers from ${GENERATE_CHANGELOG_SCRIPT}" >&2
     exit 1
 fi
 
+eval "${generate_sections_body_definition}"
 eval "${generate_entry_definition}"
 
 echo "=== Testing per-package changelog generation and lookup ==="
@@ -80,7 +90,7 @@ RELEASE_DATE="2026-02-22"
 pkg_changelog_entry=$(generate_entry "${pkg_version}" "${RELEASE_DATE}" "${pkg_commits}")
 PKG_CHANGELOGS=$(echo "${PKG_CHANGELOGS}" | jq -c --arg path "${pkg_path}" --arg entry "${pkg_changelog_entry}" '. + {($path): $entry}')
 
-stored=$(echo "${PKG_CHANGELOGS}" | jq -r --arg path "${pkg_path}" '.[$path] // empty')
+stored=$(echo "${PKG_CHANGELOGS}" | jq -r --arg path "${pkg_path}" '.[$path] // empty' | tr -d '\r')
 run_test "PKG_CHANGELOGS stores entry keyed by package path" \
     "## [1.2.0] - 2026-02-22" \
     "$(echo "${stored}" | head -n 1)"
@@ -179,8 +189,8 @@ for pkg in "packages/pkg-a:1.0.0" "packages/pkg-b:2.1.0"; do
     PKG_CHANGELOGS=$(echo "${PKG_CHANGELOGS}" | jq -c --arg p "${path}" --arg e "${entry}" '. + {($p): $e}')
 done
 
-pkg_a_entry=$(echo "${PKG_CHANGELOGS}" | jq -r '."packages/pkg-a" // empty' | head -n 1)
-pkg_b_entry=$(echo "${PKG_CHANGELOGS}" | jq -r '."packages/pkg-b" // empty' | head -n 1)
+pkg_a_entry=$(echo "${PKG_CHANGELOGS}" | jq -r '.["packages/pkg-a"] // empty' | tr -d '\r' | head -n 1)
+pkg_b_entry=$(echo "${PKG_CHANGELOGS}" | jq -r '.["packages/pkg-b"] // empty' | tr -d '\r' | head -n 1)
 
 run_test "Multiple packages stored: pkg-a header correct" \
     "## [1.0.0] - 2026-02-22" \
